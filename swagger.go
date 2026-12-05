@@ -21,6 +21,8 @@ package swagger
 
 import (
 	"context"
+	"embed"
+	"io/fs"
 	"sync"
 
 	laravel "go.laravel.com"
@@ -28,6 +30,9 @@ import (
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
 )
+
+//go:embed views
+var views embed.FS
 
 // Swagger is the package. Install it with laravel.Options.Packages.
 type Swagger struct {
@@ -61,7 +66,15 @@ func (d *Docs) Config() *Config {
 	return &d.config
 }
 
-// Register installs the package and its l5-swagger:generate command.
+// Register installs the package. For each documentation, in a group with
+// its group options, it serves:
+//
+//	GET /api/documentation        l5-swagger.default.api              Swagger UI
+//	GET /docs                     l5-swagger.default.docs             the document
+//	GET /docs/asset/{asset}       l5-swagger.default.asset            Swagger UI's assets
+//	GET /api/oauth2-callback      l5-swagger.default.oauth2_callback  OAuth 2 redirects
+//
+// The routes are bare: they run no group's middleware but their own.
 func (s *Swagger) Register(app *laravel.Registrar) error {
 	appConfig := app.Config()
 	cfg := configFromEnv(app.Env(), appConfig)
@@ -73,15 +86,49 @@ func (s *Swagger) Register(app *laravel.Registrar) error {
 	}
 
 	docs := &Docs{config: cfg, basePath: appConfig.App.BasePath, appName: appConfig.App.Name, app: appConfig}
+	files, err := fs.Sub(views, "views")
+	if err != nil {
+		return err
+	}
+
 	app.Services(docs)
+	app.Views("l5-swagger", files)
 	app.Commands(&GenerateDocs{})
 	app.Bare(func(route *routing.Router, _ *config.Config) {
 		// Every router shares one table, so this one lists the application's
 		// routes too once they're all registered.
 		docs.routes = route.Routes
+		for _, doc := range docs.config.Documentations {
+			docs.register(route, doc)
+		}
 	})
 
 	return nil
+}
+
+func (d *Docs) register(route *routing.Router, doc *Documentation) {
+	group := route
+	if doc.Routes.Group.Domain != "" {
+		group = group.Domain(doc.Routes.Group.Domain)
+	}
+	if doc.Routes.Group.Prefix != "" {
+		group = group.Prefix(doc.Routes.Group.Prefix)
+	}
+	if len(doc.Routes.Group.Middleware) > 0 {
+		group = group.Middleware(doc.Routes.Group.Middleware...)
+	}
+
+	name := "l5-swagger." + doc.Name + "."
+	if doc.Routes.API != "" {
+		group.Get(doc.Routes.API, d.api(doc)).Middleware(doc.Routes.Middleware.API...).Name(name + "api")
+	}
+	if doc.Routes.Docs != "" {
+		group.Get(doc.Routes.Docs, d.docs(doc)).Middleware(doc.Routes.Middleware.Docs...).Name(name + "docs")
+		group.Get(doc.Routes.Docs+"/asset/{asset}", d.asset(doc)).Middleware(doc.Routes.Middleware.Asset...).Name(name + "asset")
+	}
+	if doc.Routes.OAuth2Callback != "" {
+		group.Get(doc.Routes.OAuth2Callback, d.oauth2Callback(doc)).Middleware(doc.Routes.Middleware.OAuth2Callback...).Name(name + "oauth2_callback")
+	}
 }
 
 var _ laravel.Package = (*Swagger)(nil)
